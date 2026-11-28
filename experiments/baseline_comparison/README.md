@@ -19,5 +19,4 @@ over the six properties.
 
 Use [the baseline runner](../../il_property_prediction/scripts/run_split_baselines.py)
 with a fixed partition and its matching split-specific L3 inputs. The two scripts
-in `scripts/` use the same entry point. Run with `--help` for input options and
-see Section S6 of the Supporting Information for the experimental settings.
+in `scripts/` use the same entry point. Run with `--help` for input options.
