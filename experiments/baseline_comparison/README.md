@@ -21,14 +21,20 @@ from copied and interpolated training labels. NMAE divides each property's
 log-space MAE by its training-fitted scale, followed by an equal-weight mean
 over the six properties.
 
-Inspect available command options from the repository root:
+## Run the submitted SI S6 baseline settings
 
-```bash
-python experiments/baseline_comparison/scripts/run_baseline_comparison.py --help
-python experiments/baseline_comparison/scripts/run_split_baseline_comparison.py --help
+Use `il_property_prediction/scripts/run_split_baselines.py` with the fixed
+partition and its matching split-specific L3 arrays. Example from the repository
+root for one partition and training seed:
+
+```powershell
+python il_property_prediction/scripts/run_split_baselines.py --cases random_il_level --seed 42 --data-dir "$PWD/experiments/reviewer_revision/outputs/prepared/random_il_level/L3" --split-path "$PWD/experiments/reviewer_revision/configs/proposed_splits/il_level_seed42.json" --models rf,xgboost,lgbm,chemberta,mpnn_concat,gcn,gat,graphsage
 ```
 
-`il_property_prediction/scripts/run_split_baselines.py` supplies the shared
-descriptor and graph implementations. The manuscript and SI provide the
-reported comparisons; numerical performance-figure sources are linked from
-`experiments/result_analysis/figure_source_map.csv`.
+The command assumes access to the archived split-specific inputs, graph cache,
+and pretrained model. Run each partition with seeds 0, 42, and 123 for the
+three-seed summary. This entry point uses the six-feature condition basis,
+original-label scaling, the S6 tree parameters, and per-property ChemBERTa
+MLPs with frozen CLS embeddings from `DeepChem/ChemBERTa-77M-MTR`.
+The two scripts in `experiments/baseline_comparison/scripts/` forward to the
+same entry point and accept the same options.
