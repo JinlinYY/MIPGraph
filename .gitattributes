@@ -14,3 +14,9 @@ method.png -filter -diff -merge -text
 # Canonical manuscript CSVs are byte-audited. Preserve their recorded bytes.
 experiments/result_analysis/figures/manuscript_figure_source_data/*.csv -text whitespace=cr-at-eol
 experiments/result_analysis/figures/manuscript_figure_source_data/**/*.csv -text whitespace=cr-at-eol
+
+# Store the two revised figures' raster exports as ordinary Git files.
+/experiments/result_analysis/figures/auditable_virtual_screening_validation/auditable_virtual_screening_validation.png -filter -diff -merge -text
+/experiments/result_analysis/figures/auditable_virtual_screening_validation/auditable_virtual_screening_validation.tiff -filter -diff -merge -text
+/experiments/result_analysis/figures/dataset_statistics/dataset_statistics.png -filter -diff -merge -text
+/experiments/result_analysis/figures/dataset_statistics/dataset_statistics.tiff -filter -diff -merge -text
