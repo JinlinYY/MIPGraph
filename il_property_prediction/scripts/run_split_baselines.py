@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 import torch
 from sklearn.ensemble import RandomForestRegressor
+from sklearn.preprocessing import StandardScaler
 
 
 PROJECT_DIR = Path(__file__).resolve().parents[1]
@@ -36,8 +37,9 @@ PROPERTY_NAMES = [
 ]
 
 DEFAULT_CASES = {
-    "random_il_level": "data/processed_ilthermo_interpolated/splits/il_level_seed42.json",
-    "property_balanced_il_level": "data/processed_ilthermo_interpolated/splits/il_level_property_balanced_seed42.json",
+    "random_point": "data/processed/splits/row_level_seed42.json",
+    "random_il_level": "data/processed/splits/il_level_seed42.json",
+    "property_balanced_il_level": "data/processed/splits/il_level_property_balanced_seed42.json",
     "ion_family": "data/processed/splits/il_level_family_pair_seed42.json",
 }
 
@@ -144,10 +146,14 @@ def prepare_data(
     df = pd.read_csv(clean_csv)
     arrays = load_npz(arrays_path)
     split = load_split(split_path)
+    for fold in ("val", "test"):
+        ids = split[fold]
+        if not np.array_equal(arrays["mask"][ids], arrays["evaluation_mask"][ids]):
+            raise ValueError(f"{fold} contains completed labels; use the matching split-specific L3 arrays")
     _, target_scaler, y_scaled, condition, weights = fit_scalers(
         arrays,
         split["train"],
-        target_mask_key="mask",
+        target_mask_key="evaluation_mask",
     )
     descriptors = build_descriptor_features(df, graph_cache_path, include_functional_groups)
     basis = condition_basis(condition, arrays["temperature"])
@@ -183,7 +189,9 @@ def make_tree_model(name: str, seed: int, n_jobs: int):
         return XGBRegressor(
             n_estimators=200,
             max_depth=6,
-            learning_rate=0.1,
+            learning_rate=0.01,
+            subsample=0.8,
+            colsample_bytree=0.8,
             objective="reg:squarederror",
             random_state=seed,
             n_jobs=n_jobs,
@@ -196,9 +204,12 @@ def make_tree_model(name: str, seed: int, n_jobs: int):
         return LGBMRegressor(
             n_estimators=200,
             max_depth=6,
-            learning_rate=0.1,
+            learning_rate=0.01,
+            subsample=0.8,
+            colsample_bytree=0.8,
             random_state=seed,
             n_jobs=n_jobs,
+            subsample_freq=1,
             verbose=-1,
         )
     raise ValueError(f"Unsupported tree model: {name}")
@@ -325,9 +336,10 @@ def run_tree_baseline(
     manifest = {
         "model": model_name,
         "kind": "tree",
+        "estimator_params": make_tree_model(model_name, seed, n_jobs).get_params(),
         "split_case": case_name,
         "split_path": str(split_path),
-        "target_scaler_mask": "mask",
+        "target_scaler_mask": "evaluation_mask",
         "train_mask": "mask",
         "eval_mask": "evaluation_mask",
         "uses_label_weight": True,
@@ -407,29 +419,64 @@ def run_chemberta_baseline(
         [embeddings, condition_basis(data.condition, data.arrays["temperature"])],
         axis=1,
     ).astype(np.float32)
-    pred_scaled = fit_property_models(
-        "chemberta",
-        features,
-        data,
-        seed,
-        n_jobs,
-        lambda model_seed, jobs: RandomForestRegressor(
-            n_estimators=100,
-            random_state=model_seed,
-            n_jobs=jobs,
-        ),
-    )
+    train_ids = np.asarray(data.split["train"], dtype=int)
+    val_ids = np.asarray(data.split["val"], dtype=int)
+    feature_scaler = StandardScaler().fit(features[train_ids])
+    features = torch.from_numpy(feature_scaler.transform(features)).to(device)
+    nn = torch.nn
+    pred_scaled = np.empty_like(data.y_scaled)
+    for j, prop in enumerate(PROPERTY_NAMES):
+        torch.manual_seed(seed + j)
+        train = train_ids[data.arrays["mask"][train_ids, j] > 0]
+        val = val_ids[data.arrays["evaluation_mask"][val_ids, j] > 0]
+        if len(train) < 2 or not len(val):
+            raise ValueError(f"Insufficient training or original validation labels for {prop}")
+        targets = torch.from_numpy(data.y_scaled[:, j]).to(device)
+        weights = torch.from_numpy(data.weights[train, j]).to(device)
+        loader = torch.utils.data.DataLoader(
+            torch.utils.data.TensorDataset(features[train], targets[train], weights),
+            batch_size=256, shuffle=True,
+        )
+        model = nn.Sequential(
+            nn.Linear(features.shape[1], 512), nn.ReLU(), nn.Dropout(0.1),
+            nn.Linear(512, 256), nn.ReLU(), nn.Dropout(0.1), nn.Linear(256, 1),
+        ).to(device)
+        optimizer = torch.optim.Adam(model.parameters(), lr=0.001, weight_decay=1e-5)
+        best_score, best_state, stale = math.inf, None, 0
+        for _ in range(100):
+            model.train()
+            for x, y, weight in loader:
+                optimizer.zero_grad(set_to_none=True)
+                loss = masked_weighted_mse(model(x).squeeze(-1), y, torch.ones_like(weight), weight)
+                loss.backward()
+                nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+                optimizer.step()
+            model.eval()
+            with torch.no_grad():
+                score = (model(features[val]).squeeze(-1) - targets[val]).abs().mean().item()
+            if score < best_score:
+                best_score, best_state, stale = score, copy.deepcopy(model.state_dict()), 0
+            else:
+                stale += 1
+                if stale >= 20:
+                    break
+        if best_state is None:
+            raise RuntimeError(f"No finite ChemBERTa validation score for {prop}")
+        model.load_state_dict(best_state)
+        with torch.no_grad():
+            pred_scaled[:, j] = model(features).squeeze(-1).cpu().numpy()
     metrics, predictions = predictions_to_metrics(data, pred_scaled)
     manifest = {
         "model": "chemberta",
-        "kind": "pretrained_smiles_transformer_rf",
+        "kind": "pretrained_smiles_transformer_mlp",
         "pretrained_model": args.chemberta_model,
+        "feature_dim": features.shape[1],
         "split_case": case_name,
         "split_path": str(split_path),
-        "target_scaler_mask": "mask",
+        "target_scaler_mask": "evaluation_mask",
         "train_mask": "mask",
         "eval_mask": "evaluation_mask",
-        "downstream_predictor": "RandomForestRegressor(n_estimators=100)",
+        "downstream_predictor": "Six independent property MLPs (512/256 hidden units)",
         "features": "ChemBERTa [CLS] embedding + condition_basis",
         "seed": seed,
     }
@@ -601,7 +648,7 @@ def evaluate_mpnn(
             pred_scaled[idx] = pred
     metrics, predictions = predictions_to_metrics(data, pred_scaled, split_name=split_name)
     log_metrics = metrics["log_space"]
-    score = float(log_metrics["macro_log_R2"] - 0.2 * log_metrics["macro_log_NMAE"])
+    score = -float(log_metrics["macro_log_NMAE"])
     return metrics, predictions, score
 
 
@@ -677,7 +724,7 @@ def run_mpnn_concat_baseline(
         "kind": "graph_neural_network",
         "split_case": case_name,
         "split_path": str(split_path),
-        "target_scaler_mask": "mask",
+        "target_scaler_mask": "evaluation_mask",
         "train_mask": "mask",
         "eval_mask": "evaluation_mask",
         "best_val_score": best_score,
@@ -777,7 +824,7 @@ def run_graph_backbone_baseline(
         "kind": "graph_neural_network",
         "split_case": case_name,
         "split_path": str(split_path),
-        "target_scaler_mask": "mask",
+        "target_scaler_mask": "evaluation_mask",
         "train_mask": "mask",
         "eval_mask": "evaluation_mask",
         "best_val_score": best_score,
@@ -955,34 +1002,42 @@ def parse_cases(text: str) -> dict[str, Path]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run leakage-free split baselines for IL property prediction.")
-    parser.add_argument("--data-dir", default="data/processed_ilthermo_interpolated")
+    parser.add_argument("--data-dir", help="Split-specific L3 directory containing the clean CSV and arrays.")
     parser.add_argument("--graph-cache", default="data/processed/graph_cache_fg.pt")
-    parser.add_argument("--output-root", default="outputs/split_baseline_comparison_seed42")
+    parser.add_argument("--output-root")
     parser.add_argument("--random-point-root", default="outputs/baseline_comparison_random_point_seed42")
     parser.add_argument("--split-strategy-root", default="outputs/split_strategy_comparison_seed42")
-    parser.add_argument("--cases", default="random_il_level,property_balanced_il_level,ion_family")
-    parser.add_argument("--models", default="rf,xgboost,lgbm")
+    parser.add_argument("--cases", default="random_il_level")
+    parser.add_argument("--split-path", help="Override the fixed partition for the selected case.")
+    parser.add_argument("--models", default="rf,xgboost,lgbm,chemberta,mpnn_concat,gcn,gat,graphsage")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--n-jobs", type=int, default=1)
     parser.add_argument("--no-functional-groups", action="store_true")
     parser.add_argument("--skip-existing", action="store_true")
     parser.add_argument("--summary-only", action="store_true")
     parser.add_argument("--device", default=None)
-    parser.add_argument("--chemberta-model", default="seyonec/ChemBERTa-zinc-base-v1")
+    parser.add_argument("--chemberta-model", default="DeepChem/ChemBERTa-77M-MTR")
     parser.add_argument("--chemberta-batch-size", type=int, default=32)
     parser.add_argument("--allow-chemberta-download", action="store_true")
     parser.add_argument("--mpnn-epochs", type=int, default=100)
-    parser.add_argument("--mpnn-patience", type=int, default=20)
-    parser.add_argument("--mpnn-batch-size", type=int, default=128)
+    parser.add_argument("--mpnn-patience", type=int, default=40)
+    parser.add_argument("--mpnn-batch-size", type=int, default=256)
     parser.add_argument("--mpnn-hidden-dim", type=int, default=64)
     parser.add_argument("--mpnn-dropout", type=float, default=0.1)
-    parser.add_argument("--mpnn-lr", type=float, default=0.001)
+    parser.add_argument("--mpnn-lr", type=float, default=0.00005)
     parser.add_argument("--mpnn-grad-clip", type=float, default=5.0)
     args = parser.parse_args()
 
-    data_dir = resolve(args.data_dir)
+    cases = parse_cases(args.cases) if not args.summary_only else {}
+    if not args.summary_only and (len(cases) != 1 or not args.data_dir):
+        parser.error("Select one --cases value and supply its split-specific L3 --data-dir.")
+    if args.split_path and len(cases) != 1:
+        parser.error("--split-path requires one training case.")
+    if args.split_path:
+        cases = {next(iter(cases)): resolve(args.split_path)}
+    data_dir = resolve(args.data_dir) if args.data_dir else None
     graph_cache_path = resolve(args.graph_cache)
-    output_root = resolve(args.output_root)
+    output_root = resolve(args.output_root or f"outputs/table1_s6_seed{args.seed}")
     random_point_root = resolve(args.random_point_root)
     split_strategy_root = resolve(args.split_strategy_root)
     models = [item.strip() for item in args.models.split(",") if item.strip()]
@@ -992,7 +1047,7 @@ def main() -> None:
         raise ValueError(f"Unknown models: {unknown_models}. Choose from {sorted(supported)}")
 
     if not args.summary_only:
-        for case_name, split_path in parse_cases(args.cases).items():
+        for case_name, split_path in cases.items():
             print(f"[case] {case_name}: {split_path}")
             data = prepare_data(
                 data_dir,
